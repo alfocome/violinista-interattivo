@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Violinista interattivo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #e9e6e0; }
+  #stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  #screen { height: 100%; max-width: 100%; aspect-ratio: 9 / 16; object-fit: contain; display: block; }
+
+  #intro { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+           background: rgba(0, 0, 0, .72); text-align: center; transition: opacity .6s; }
+  #intro.gone { opacity: 0; pointer-events: none; }
+  #intro .box { max-width: 30em; }
+  #intro h1 { font-weight: 500; font-size: 1.6rem; letter-spacing: .02em; margin: 0 0 .6em; }
+  #intro p { margin: 0 0 1.4em; color: #bdb8ae; text-wrap: pretty; }
+  #start { font: inherit; color: #111; background: #e9e6e0; border: 0; border-radius: 999px;
+           padding: .7em 1.8em; cursor: pointer; }
+  #start:disabled { opacity: .5; cursor: default; }
+  #start:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+  #progress { margin-top: 1.2em; font-size: .85rem; color: #8f8a80; min-height: 1.4em;
+              font-variant-numeric: tabular-nums; }
+
+  #notice { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw;
+            background: rgba(20, 20, 20, .85); padding: .6em 1em; border-radius: 8px; font-size: .85rem;
+            opacity: 0; transition: opacity .5s; pointer-events: none; text-align: center; }
+  #notice.show { opacity: 1; }
+
+  #debug { position: fixed; top: 12px; left: 12px; display: none; background: rgba(0, 0, 0, .7);
+           padding: 8px; border-radius: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace;
+           white-space: pre; }
+  #debug.show { display: block; }
+  #cam { display: block; width: 200px; transform: scaleX(-1); border-radius: 4px; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="screen" width="540" height="960"></canvas></div>
+
+<div id="debug"><video id="cam" playsinline muted></video><span id="stats"></span></div>
+<div id="notice" role="status"></div>
+
+<div id="intro">
+  <div class="box">
+    <h1>Violinista interattivo</h1>
+    <p>Muovi le mani davanti alla webcam per far suonare il violinista.
+       L'immagine della webcam resta sul tuo dispositivo: non viene registrata né inviata.</p>
+    <button id="start" disabled>Avvia</button>
+    <div id="progress">Caricamento…</div>
+  </div>
+</div>
+
+<script type="module">
+// ---------------------------------------------------------------- settings
+// Same values as the TouchDesigner "Interaction" page.
+const CFG = {
+  frames:    [59, 63, 94],   // images in frames/video1, video2, video3
+  fps:       24,
+  threshold: 0.15,           // hand speed (normalized units / sec) that counts as motion
+  holdTime:  3.0,            // sec without motion before going back
+  smoothing: 0.2,            // sec
+  presence:  0.3,            // sec a hand must stay tracked before it counts
+  maxJump:   0.15,           // larger jumps between two detections are tracking glitches
+  detectConf: 0.7, presenceConf: 0.7, trackConf: 0.5,
+};
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL  = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+// wrist + the five fingertips
+const POINTS = [0, 4, 8, 12, 16, 20];
+
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+const last = i => CFG.frames[i] - 1;
+
+// ---------------------------------------------------------------- frames
+const images = [[], [], []];
+const loaded = [false, false, false];
+
+async function loadVideo(i, onProgress) {
+  const n = CFG.frames[i];
+  let done = 0, next = 0;
+  async function worker() {
+    while (next < n) {
+      const k = next++;
+      // decoded up front into bitmaps, so drawing a frame never waits on the decoder
+      const res = await fetch(`frames/video${i + 1}/${String(k).padStart(4, '0')}.webp`);
+      if (!res.ok) throw new Error(`frame ${i + 1}/${k}: ${res.status}`);
+      images[i][k] = await createImageBitmap(await res.blob());
+      onProgress?.(++done, n);
+    }
+  }
+  await Promise.all(Array.from({ length: 8 }, worker));
+  loaded[i] = true;
+}
+
+// ---------------------------------------------------------------- sequencer
+//   V1  : video 1 ping-pong loop (idle)
+//   V2F : hands moved -> wait for video 1 to reach its LAST frame, then video 2 plays 0 -> last
+//   V3  : video 3 ping-pong loop from frame 0
+//   V2B : no motion for holdTime -> wait for video 3 to come back to its FIRST frame,
+//         then video 2 plays last -> 0
+//   back to V1: video 1 starts from its last frame and ping-pongs
+const SHOWN = { V1: 0, V2F: 1, V3: 2, V2B: 1 };
+const s = {
+  mode: 'V1', pos: [0, 0, 0], dir: [1, 1, 1],
+  speed: 0, lastMotion: -1e9, go: false, back: false,
+};
+
+function pingpong(i, dt) {
+  const end = last(i);
+  let p = s.pos[i] + s.dir[i] * CFG.fps * dt, hit = null;
+  if (p >= end)    { p = end; s.dir[i] = -1; hit = 'last'; }
+  else if (p <= 0) { p = 0;   s.dir[i] = 1;  hit = 'first'; }
+  s.pos[i] = p;
+  return hit;
+}
+
+function oneway(i, dt, d) {
+  const end = last(i);
+  const p = s.pos[i] + d * CFG.fps * dt;
+  if (d > 0 && p >= end) { s.pos[i] = end; return true; }
+  if (d < 0 && p <= 0)   { s.pos[i] = 0;   return true; }
+  s.pos[i] = p;
+  return false;
+}
+
+function step(now, dt) {
+  const moving = s.speed > CFG.threshold;
+  if (moving) s.lastMotion = now;
+  const idle = now - s.lastMotion;
+
+  if (s.mode === 'V1') {
+    if (moving) s.go = true;
+    const hit = pingpong(0, dt);
+    // video 1 reached its last frame with a pending start -> video 2 from frame 0
+    if (s.go && hit === 'last' && loaded[1] && loaded[2]) {
+      s.pos[0] = last(0); s.pos[1] = 0; s.go = false; s.mode = 'V2F';
+    }
+  } else if (s.mode === 'V2F') {
+    if (oneway(1, dt, +1)) {
+      s.pos[2] = 0; s.dir[2] = 1; s.back = false; s.mode = 'V3';
+    }
+  } else if (s.mode === 'V3') {
+    if (idle >= CFG.holdTime) s.back = true;
+    else if (moving) s.back = false;          // hands came back before video 3 returned
+    const hit = pingpong(2, dt);
+    // video 3 came back to its first frame with a pending return -> video 2 backwards
+    if (s.back && hit === 'first') {
+      s.pos[2] = 0; s.pos[1] = last(1); s.back = false; s.mode = 'V2B';
+    }
+  } else if (s.mode === 'V2B') {
+    if (oneway(1, dt, -1)) {
+      s.pos[0] = last(0); s.dir[0] = -1; s.go = false; s.mode = 'V1';
+    }
+  }
+  return idle;
+}
+
+let drawn = null;
+function draw() {
+  const v = SHOWN[s.mode];
+  const img = images[v][Math.min(Math.floor(s.pos[v] + 1e-6), last(v))];
+  if (img && img !== drawn) { ctx.drawImage(img, 0, 0, canvas.width, canvas.height); drawn = img; }
+}
+
+// ---------------------------------------------------------------- hand motion
+// Mean landmark displacement per second, in normalized image coordinates.
+// A hand only counts once it has been tracked continuously for `presence` sec
+// (the detector sometimes flashes a false hand on a face for a frame or two),
+// and detections where a hand teleports further than `maxJump` are ignored.
+const cam = $('cam');
+let landmarker = null, camTime = -1, prevHands = {}, seen = {}, lastDetect = 0;
+
+function onHands(result, now) {
+  const hands = {};
+  (result.landmarks || []).forEach((lm, h) => { hands[h] = POINTS.map(p => [lm[p].x, lm[p].y]); });
+  for (const h in seen) if (!(h in hands)) delete seen[h];
+  for (const h in hands) if (!(h in seen)) seen[h] = now;
+
+  const dt = Math.max(now - lastDetect, 1e-3);
+  let total = 0, count = 0;
+  for (const h in hands) {
+    const prev = prevHands[h];
+    if (now - seen[h] < CFG.presence || !prev) continue;
+    const d = hands[h].map(([x, y], k) => Math.hypot(x - prev[k][0], y - prev[k][1]));
+    if (Math.max(...d) > CFG.maxJump) continue;
+    total += d.reduce((a, b) => a + b, 0);
+    count += d.length;
+  }
+  prevHands = hands;
+  const inst = count && lastDetect ? total / count / dt : 0;
+  const a = CFG.smoothing <= 0 ? 1 : Math.min(1, dt / CFG.smoothing);
+  s.speed += (inst - s.speed) * a;
+  lastDetect = now;
+}
+
+function detect(now) {
+  if (!landmarker || cam.readyState < 2) return;
+  if (cam.currentTime !== camTime) {
+    camTime = cam.currentTime;
+    onHands(landmarker.detectForVideo(cam, performance.now()), now);
+  } else if (now - lastDetect > 0.5) {
+    s.speed = 0;                               // camera stalled: no motion
+  }
+}
+
+async function startCamera() {
+  const { HandLandmarker, FilesetResolver } = await import(`${VISION}/vision_bundle.mjs`);
+  const fileset = await FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+  const options = delegate => ({
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: CFG.detectConf,
+    minHandPresenceConfidence: CFG.presenceConf,
+    minTrackingConfidence: CFG.trackConf,
+  });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 640 }, height: { ideal: 360 }, facingMode: 'user' }, audio: false,
+  });
+  cam.srcObject = stream;
+  await cam.play();
+  try { landmarker = await HandLandmarker.createFromOptions(fileset, options('GPU')); }
+  catch { landmarker = await HandLandmarker.createFromOptions(fileset, options('CPU')); }
+}
+
+// ---------------------------------------------------------------- main loop
+const stats = $('stats'), debug = $('debug');
+let prevT = 0, running = false;
+
+function frame(t) {
+  const now = t / 1000;
+  const dt = Math.min(now - prevT, 0.1);       // a hidden tab must not fast-forward the videos
+  prevT = now;
+  detect(now);
+  const idle = step(now, dt);
+  draw();
+  if (debug.classList.contains('show')) {
+    stats.textContent =
+      `stato   ${s.mode}\n` +
+      `frame   ${s.pos.map(p => p.toFixed(0).padStart(2)).join(' / ')}\n` +
+      `mani    ${Object.keys(prevHands).length}\n` +
+      `speed   ${s.speed.toFixed(3)}  (soglia ${CFG.threshold})\n` +
+      `fermo   ${Math.min(idle, 999).toFixed(1)} s`;
+  }
+  requestAnimationFrame(frame);
+}
+
+function notice(text, ms = 6000) {
+  const n = $('notice');
+  n.textContent = text;
+  n.classList.add('show');
+  setTimeout(() => n.classList.remove('show'), ms);
+}
+
+const startBtn = $('start'), progress = $('progress');
+
+loadVideo(0, (d, n) => { progress.textContent = `Caricamento ${Math.round(100 * d / n)}%`; })
+  .then(() => {
+    draw();
+    startBtn.disabled = false;
+    progress.textContent = '';
+    // the other two sequences load in the background; video 2 cannot start before they are ready
+    return Promise.all([loadVideo(1), loadVideo(2)]);
+  })
+  .catch(() => { progress.textContent = 'Errore nel caricamento delle immagini.'; });
+
+startBtn.addEventListener('click', () => {
+  if (running) return;
+  running = true;
+  $('intro').classList.add('gone');
+  requestAnimationFrame(t => { prevT = t / 1000; requestAnimationFrame(frame); });
+  startCamera().catch(err => {
+    console.warn(err);
+    notice('Webcam o rilevamento mani non disponibili: resta in loop il primo video.', 9000);
+  });
+});
+
+addEventListener('keydown', e => {
+  if (e.key === 'd' || e.key === 'D') debug.classList.toggle('show');
+  if (e.key === 'f' || e.key === 'F') {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen?.();
+  }
+});
+
+// test hook: violinista.simulate(1) fakes one second of hand motion
+window.violinista = {
+  state: s, config: CFG, loaded, step, draw,
+  simulate(sec = 1) {
+    const until = performance.now() + sec * 1000;
+    const id = setInterval(() => {
+      s.speed = 10;
+      if (performance.now() > until) { clearInterval(id); s.speed = 0; }
+    }, 16);
+  },
+};
+</script>
+</body>
+</html>
