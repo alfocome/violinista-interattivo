@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Violinisti nei palchi</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #e9e6e0; }
+  #stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  #screen { width: 100%; max-height: 100%; aspect-ratio: 900 / 420; display: block; cursor: crosshair; }
+
+  #intro { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+           background: rgba(0, 0, 0, .72); text-align: center; transition: opacity .6s; }
+  #intro.gone { opacity: 0; pointer-events: none; }
+  #intro .box { max-width: 32em; }
+  #intro h1 { font-weight: 500; font-size: 1.6rem; letter-spacing: .02em; margin: 0 0 .6em; }
+  #intro p { margin: 0 0 1.4em; color: #bdb8ae; text-wrap: pretty; }
+  #start { font: inherit; color: #111; background: #e9e6e0; border: 0; border-radius: 999px;
+           padding: .7em 1.8em; cursor: pointer; }
+  #start:disabled { opacity: .5; cursor: default; }
+  #start:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+  #progress { margin-top: 1.2em; font-size: .85rem; color: #8f8a80; min-height: 1.4em;
+              font-variant-numeric: tabular-nums; }
+
+  #notice { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw;
+            background: rgba(20, 20, 20, .85); padding: .6em 1em; border-radius: 8px; font-size: .85rem;
+            opacity: 0; transition: opacity .5s; pointer-events: none; text-align: center; }
+  #notice.show { opacity: 1; }
+
+  #debug { position: fixed; top: 12px; left: 12px; display: none; background: rgba(0, 0, 0, .7);
+           padding: 8px; border-radius: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace;
+           white-space: pre; color: #e9e6e0; }
+  #debug.show { display: block; }
+  #cam { display: block; width: 200px; transform: scaleX(-1); border-radius: 4px; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="screen" width="1800" height="840"></canvas></div>
+
+<div id="debug"><video id="cam" playsinline muted></video><span id="stats"></span></div>
+<div id="notice" role="status"></div>
+
+<div id="intro">
+  <div class="box">
+    <h1>Violinisti nei palchi</h1>
+    <p>Dieci violinisti nei palchi del teatro. Muovi le mani davanti alla webcam: si svegliano e suonano
+       quelli che le tue mani raggiungono sullo schermo. Senza webcam puoi provare con il mouse.
+       L'immagine della webcam resta sul tuo dispositivo: non viene registrata né inviata.</p>
+    <button id="start" disabled>Avvia</button>
+    <div id="progress">Caricamento…</div>
+  </div>
+</div>
+
+<script type="module">
+// ---------------------------------------------------------------- settings
+const CFG = {
+  background: 'teatro/palchi.jpg',   // 900 x 420
+  scene:  { w: 900, h: 420 },        // coordinates below are in background pixels
+  // the ten boxes: x, y, w, h of the opening. The violinist is scaled to fit it,
+  // so size follows perspective: near boxes are big, far ones are small.
+  boxes: [
+    [ 27, 323, 43, 72], [207, 329, 46, 53], [331, 325, 59, 51],
+    [506, 328, 62, 44], [645, 329, 47, 44], [746, 326, 34, 65],
+    [212, 226, 51, 48], [572, 234, 56, 44], [695, 208, 35, 53],
+    [502,  73, 57, 43],
+  ],
+  // the part of the 540x960 frames that holds the violinist (union over all three videos)
+  crop: { x: 70, y: 215, w: 470, h: 525 },
+  fill: 0.95,                        // fraction of the box height the violinist takes
+  brightness: 0.78,                  // the boxes are dim: darken the violinists a bit
+  frames:    [59, 63, 94],           // images in frames/videoN_alpha
+  fps:       24,
+  hitMargin: 4,                      // background px around a box that still count as "touching" it
+  threshold: 0.15,                   // hand speed (normalized units / sec) that counts as motion
+  holdTime:  3.0,                    // sec without motion before going back
+  smoothing: 0.2,                    // sec
+  presence:  0.3,                    // sec a hand must stay tracked before it counts
+  maxJump:   0.15,                   // larger jumps between two detections are tracking glitches
+  detectConf: 0.7, presenceConf: 0.7, trackConf: 0.5,
+};
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL  = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const POINTS = [8];                         // only the index fingertip selects and moves a violinist
+// bones of the hand, for the drawn skeleton
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+const K = canvas.width / CFG.scene.w;       // background px -> canvas px
+const last = i => CFG.frames[i] - 1;
+
+// ---------------------------------------------------------------- frames
+const images = [[], [], []];
+const loaded = [false, false, false];
+let bg = null;
+
+async function loadVideo(i, onProgress) {
+  const n = CFG.frames[i], c = CFG.crop;
+  let done = 0, next = 0;
+  async function worker() {
+    while (next < n) {
+      const k = next++;
+      const res = await fetch(`frames/video${i + 1}_alpha/${String(k).padStart(4, '0')}.webp`);
+      if (!res.ok) throw new Error(`frame ${i + 1}/${k}: ${res.status}`);
+      // cropped to the violinist while decoding: keeps memory low and draws fast
+      images[i][k] = await createImageBitmap(await res.blob(), c.x, c.y, c.w, c.h);
+      onProgress?.(++done, n);
+    }
+  }
+  await Promise.all(Array.from({ length: 8 }, worker));
+  loaded[i] = true;
+}
+
+// ---------------------------------------------------------------- sequencer (one per violinist)
+//   V1  : video 1 ping-pong loop (rest)
+//   V2F : hands moved -> wait for video 1 to reach its LAST frame, then video 2 plays 0 -> last
+//   V3  : video 3 ping-pong loop from frame 0
+//   V2B : no motion for holdTime -> wait for video 3 to come back to its FIRST frame,
+//         then video 2 plays last -> 0
+//   back to V1: video 1 starts from its last frame and ping-pongs
+const SHOWN = { V1: 0, V2F: 1, V3: 2, V2B: 1 };
+
+const players = CFG.boxes.map(([x, y, w, h], id) => {
+  const s = Math.min(CFG.fill * h / CFG.crop.h, 1.3 * w / CFG.crop.w);   // scale of the frames
+  return {
+    id, x, y, w, h, scale: s,
+    mode: 'V1', pos: [Math.random() * (CFG.frames[0] - 1), 0, 0], dir: [Math.random() < .5 ? 1 : -1, 1, 1],
+    speed: 0, mouse: 0, lastMotion: -1e9, go: false, back: false,
+  };
+});
+const drawOrder = [...players].sort((a, b) => a.w * a.h - b.w * b.h);        // small (far) first
+const hitOrder  = [...players].sort((a, b) => b.w * b.h - a.w * a.h);        // big (near) first
+
+function pingpong(p, i, dt) {
+  const end = last(i);
+  let q = p.pos[i] + p.dir[i] * CFG.fps * dt, hit = null;
+  if (q >= end)    { q = end; p.dir[i] = -1; hit = 'last'; }
+  else if (q <= 0) { q = 0;   p.dir[i] = 1;  hit = 'first'; }
+  p.pos[i] = q;
+  return hit;
+}
+function oneway(p, i, dt, d) {
+  const end = last(i);
+  const q = p.pos[i] + d * CFG.fps * dt;
+  if (d > 0 && q >= end) { p.pos[i] = end; return true; }
+  if (d < 0 && q <= 0)   { p.pos[i] = 0;   return true; }
+  p.pos[i] = q;
+  return false;
+}
+
+function step(p, now, dt) {
+  const moving = Math.max(p.speed, p.mouse) > CFG.threshold;
+  if (moving) p.lastMotion = now;
+  const idle = now - p.lastMotion;
+
+  if (p.mode === 'V1') {
+    if (moving) p.go = true;
+    const hit = pingpong(p, 0, dt);
+    if (p.go && hit === 'last' && loaded[1] && loaded[2]) {
+      p.pos[0] = last(0); p.pos[1] = 0; p.go = false; p.mode = 'V2F';
+    }
+  } else if (p.mode === 'V2F') {
+    if (oneway(p, 1, dt, +1)) { p.pos[2] = 0; p.dir[2] = 1; p.back = false; p.mode = 'V3'; }
+  } else if (p.mode === 'V3') {
+    if (idle >= CFG.holdTime) p.back = true;
+    else if (moving) p.back = false;
+    const hit = pingpong(p, 2, dt);
+    if (p.back && hit === 'first') { p.pos[2] = 0; p.pos[1] = last(1); p.back = false; p.mode = 'V2B'; }
+  } else if (p.mode === 'V2B') {
+    if (oneway(p, 1, dt, -1)) { p.pos[0] = last(0); p.dir[0] = -1; p.go = false; p.mode = 'V1'; }
+  }
+}
+
+function drawPlayer(p) {
+  const v = SHOWN[p.mode];
+  const img = images[v][Math.min(Math.floor(p.pos[v] + 1e-6), last(v))];
+  if (!img) return;
+  const dw = CFG.crop.w * p.scale * K, dh = CFG.crop.h * p.scale * K;
+  const cx = (p.x + p.w / 2) * K, bottom = (p.y + p.h) * K;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(p.x * K, p.y * K, p.w * K, p.h * K); ctx.clip();   // stay inside the box
+  ctx.filter = `brightness(${CFG.brightness})`;
+  ctx.drawImage(img, cx - dw / 2, bottom - dh, dw, dh);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- hit test
+// A point touches a violinist when it is inside his box, with a margin around it.
+function hitPlayer(px, py) {                          // px, py in background pixels; nearest box wins
+  const m = CFG.hitMargin;
+  for (const p of hitOrder)
+    if (px >= p.x - m && px <= p.x + p.w + m && py >= p.y - m && py <= p.y + p.h + m) return p.id;
+  return -1;
+}
+
+// ---------------------------------------------------------------- hand motion
+// Hand points are mapped onto the scene (mirrored, as the user sees themselves) and
+// attributed to the box they are in; each violinist gets the mean per-second
+// displacement of the points on his box. Same filters as index.html.
+const cam = $('cam');
+let landmarker = null, camTime = -1, prevHands = {}, seen = {}, lastDetect = 0, handDots = [], skeletons = [];
+let status = 'in attesa', fps = 0, fpsN = 0, fpsT = 0;
+
+function onHands(result, now) {
+  const hands = {};
+  (result.landmarks || []).forEach((lm, h) => { hands[h] = POINTS.map(p => [lm[p].x, lm[p].y]); });
+  for (const h in seen) if (!(h in hands)) delete seen[h];
+  for (const h in hands) if (!(h in seen)) seen[h] = now;
+
+  const dt = Math.max(now - lastDetect, 1e-3);
+  const sum = new Float32Array(players.length), cnt = new Uint16Array(players.length);
+  handDots = [];
+  const S = CFG.scene;
+  skeletons = (result.landmarks || []).map(lm => lm.map(p => [(1 - p.x) * S.w, p.y * S.h]));
+  for (const h in hands) {
+    hands[h].forEach(([x, y]) => handDots.push([(1 - x) * S.w, y * S.h]));
+    const prev = prevHands[h];
+    if (now - seen[h] < CFG.presence || !prev) continue;
+    const d = hands[h].map(([x, y], k) => Math.hypot(x - prev[k][0], y - prev[k][1]));
+    if (Math.max(...d) > CFG.maxJump) continue;
+    hands[h].forEach(([x, y], k) => {
+      const i = hitPlayer((1 - x) * S.w, y * S.h);
+      if (i >= 0) { sum[i] += d[k]; cnt[i]++; }
+    });
+  }
+  prevHands = hands;
+  const a = CFG.smoothing <= 0 ? 1 : Math.min(1, dt / CFG.smoothing);
+  players.forEach((p, i) => {
+    const inst = cnt[i] && lastDetect ? sum[i] / cnt[i] / dt : 0;
+    p.speed += (inst - p.speed) * a;
+  });
+  lastDetect = now;
+}
+
+function detect(now) {
+  if (!landmarker || cam.readyState < 2) return;
+  if (cam.currentTime !== camTime) {
+    camTime = cam.currentTime;
+    onHands(landmarker.detectForVideo(cam, performance.now()), now);
+  } else if (now - lastDetect > 0.5) {
+    for (const p of players) p.speed = 0;            // camera stalled: no motion
+    handDots = []; skeletons = [];
+  }
+}
+
+async function startCamera() {
+  status = 'webcam: richiesta';
+  const { HandLandmarker, FilesetResolver } = await import(`${VISION}/vision_bundle.mjs`);
+  const fileset = await FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+  const options = delegate => ({
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: CFG.detectConf,
+    minHandPresenceConfidence: CFG.presenceConf,
+    minTrackingConfidence: CFG.trackConf,
+  });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 640 }, height: { ideal: 360 }, facingMode: 'user' }, audio: false,
+  });
+  cam.srcObject = stream;
+  await cam.play();
+  status = 'modello: caricamento';
+  try { landmarker = await HandLandmarker.createFromOptions(fileset, options('GPU')); }
+  catch { landmarker = await HandLandmarker.createFromOptions(fileset, options('CPU')); }
+  status = 'pronto';
+}
+
+// ---------------------------------------------------------------- mouse (same logic, one "hand")
+const ptr = { x: 0, y: 0, t: 0, on: false };
+canvas.addEventListener('pointermove', e => {
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * CFG.scene.w, y = (e.clientY - r.top) / r.height * CFG.scene.h;
+  const now = performance.now() / 1000;
+  if (ptr.on) {
+    const dt = Math.max(now - ptr.t, 1e-3);
+    const inst = Math.hypot((x - ptr.x) / CFG.scene.w, (y - ptr.y) / CFG.scene.h) / dt;
+    const i = hitPlayer(x, y);
+    if (i >= 0) players[i].mouse += (inst - players[i].mouse) * Math.min(1, dt / CFG.smoothing);
+  }
+  ptr.x = x; ptr.y = y; ptr.t = now; ptr.on = true;
+});
+canvas.addEventListener('pointerleave', () => { ptr.on = false; });
+
+// ---------------------------------------------------------------- visible hand
+// The tracked hand is drawn as a coloured skeleton; the index fingertip is the pointer,
+// and the box it is over is outlined so it is clear who will wake up.
+function drawHands() {
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const sk of skeletons) {
+    ctx.lineWidth = 3;
+    BONES.forEach(([a, b], i) => {
+      ctx.strokeStyle = `hsl(${(i * 17 + 170) % 360} 90% 62%)`;      // each bone its own colour
+      ctx.beginPath(); ctx.moveTo(sk[a][0] * K, sk[a][1] * K); ctx.lineTo(sk[b][0] * K, sk[b][1] * K); ctx.stroke();
+    });
+    ctx.fillStyle = '#fff';
+    for (const [x, y] of sk) { ctx.beginPath(); ctx.arc(x * K, y * K, 2.5, 0, 7); ctx.fill(); }
+    const [tx, ty] = sk[8];
+    const over = hitPlayer(tx, ty);
+    if (over >= 0) {                                                  // outline the box under the fingertip
+      const p = players[over];
+      ctx.lineWidth = 3; ctx.strokeStyle = '#ffe14a';
+      ctx.strokeRect(p.x * K - 2, p.y * K - 2, p.w * K + 4, p.h * K + 4);
+    }
+    ctx.lineWidth = 3; ctx.strokeStyle = '#ffe14a'; ctx.fillStyle = 'rgba(255,225,74,.35)';
+    ctx.beginPath(); ctx.arc(tx * K, ty * K, 9, 0, 7); ctx.fill(); ctx.stroke();   // the pointer
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- debug helpers
+function camInfo() {
+  const tr = cam.srcObject && cam.srcObject.getVideoTracks()[0];
+  if (!tr) return 'nessun flusso';
+  return `${tr.label.slice(0, 28)} | ${tr.readyState}${tr.muted ? ' | MUTED' : ''} | ${cam.videoWidth}x${cam.videoHeight}`;
+}
+function drawOverlay() {
+  ctx.lineWidth = 2; ctx.font = '16px ui-monospace, Consolas, monospace';
+  const m = CFG.hitMargin * K;
+  for (const p of players) {
+    const active = p.mode !== 'V1';
+    ctx.strokeStyle = active ? '#ff0' : 'rgba(255,255,255,.6)';
+    ctx.strokeRect(p.x * K, p.y * K, p.w * K, p.h * K);
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(0,255,255,.5)';
+    ctx.strokeRect(p.x * K - m, p.y * K - m, p.w * K + 2 * m, p.h * K + 2 * m); ctx.setLineDash([]);
+    ctx.fillStyle = active ? '#ff0' : '#fff';
+    ctx.fillText(`${p.id} ${p.mode} ${Math.max(p.speed, p.mouse).toFixed(2)}`, p.x * K + 3, p.y * K - 4);
+  }
+  ctx.fillStyle = '#0ff';
+  for (const [x, y] of handDots) { ctx.beginPath(); ctx.arc(x * K, y * K, 7, 0, 7); ctx.fill(); }
+}
+
+// ---------------------------------------------------------------- main loop
+const stats = $('stats'), debug = $('debug');
+let prevT = 0, running = false;
+
+function frame(t) {
+  const now = t / 1000;
+  const dt = Math.min(now - prevT, 0.1);
+  prevT = now;
+  detect(now);
+  for (const p of players) { p.mouse *= Math.exp(-dt / CFG.smoothing); step(p, now, dt); }
+  ctx.drawImage(bg, 0, 0, canvas.width, canvas.height);
+  for (const p of drawOrder) drawPlayer(p);
+  drawHands();
+  fpsN++; if (now - fpsT >= 1) { fps = fpsN / (now - fpsT); fpsN = 0; fpsT = now; }
+  if (debug.classList.contains('show')) {
+    drawOverlay();
+    stats.textContent =
+      `stato   ${status}\n` +
+      `fps     ${fps.toFixed(0)}\n` +
+      `camera  ${camInfo()}\n` +
+      `mani    ${Object.keys(prevHands).length}\n` +
+      `attivi  ${players.filter(p => p.mode !== 'V1').length} / ${players.length}\n` +
+      `soglia  ${CFG.threshold}`;
+  }
+  requestAnimationFrame(frame);
+}
+
+function notice(text, ms = 6000) {
+  const n = $('notice');
+  n.textContent = text;
+  n.classList.add('show');
+  setTimeout(() => n.classList.remove('show'), ms);
+}
+
+const startBtn = $('start'), progress = $('progress');
+(async () => {
+  const img = new Image(); img.src = CFG.background; await img.decode();
+  bg = await createImageBitmap(img);
+  await loadVideo(0, (d, n) => { progress.textContent = `Caricamento ${Math.round(100 * d / n)}%`; });
+  startBtn.disabled = false;
+  progress.textContent = '';
+  ctx.drawImage(bg, 0, 0, canvas.width, canvas.height);
+  for (const p of drawOrder) drawPlayer(p);
+  // video 2 and 3 load in the background; a violinist cannot start before they are ready
+  await Promise.all([loadVideo(1), loadVideo(2)]);
+})().catch(e => { console.warn(e); progress.textContent = 'Errore nel caricamento delle immagini.'; });
+
+startBtn.addEventListener('click', () => {
+  if (running) return;
+  running = true;
+  $('intro').classList.add('gone');
+  requestAnimationFrame(t => { prevT = t / 1000; requestAnimationFrame(frame); });
+  startCamera().catch(err => {
+    console.warn(err);
+    status = 'ERRORE: ' + (err && err.message || err);
+    debug.classList.add('show');
+    notice('Webcam o rilevamento mani non disponibili: puoi provare con il mouse.', 9000);
+  });
+});
+
+addEventListener('keydown', e => {
+  if (e.key === 'd' || e.key === 'D') debug.classList.toggle('show');
+  if (e.key === 'f' || e.key === 'F') {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen?.();
+  }
+});
+
+// test hook: teatro.simulate([0, 3], 1) fakes one second of hand motion on violinists 0 and 3
+window.teatro = {
+  players, config: CFG, loaded, hitPlayer,
+  feed: (landmarks, now) => onHands({ landmarks: [landmarks] }, now),   // fake a detected hand
+  simulate(list = [0], sec = 1) {
+    const until = performance.now() + sec * 1000;
+    const id = setInterval(() => {
+      for (const i of list) players[i].mouse = 10;
+      if (performance.now() > until) clearInterval(id);
+    }, 16);
+  },
+};
+</script>
+</body>
+</html>
