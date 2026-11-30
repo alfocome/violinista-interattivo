@@ -225,7 +225,7 @@ function layout() {
 
 // ---------------------------------------------------------------- il ritratto: dalla webcam a una griglia di grigi
 const samp = document.createElement('canvas'), sctx = samp.getContext('2d', { willReadFrequently: true });
-let lastFace = null, lastMask = null, target = null;
+let lastFace = null, lastMask = null, target = null, maskOk = true, noFlies = 0;
 function faceBox(lm) {
   let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
   for (const p of lm) { if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
@@ -240,7 +240,7 @@ function captureTarget() {
   sctx.fillStyle = '#000'; sctx.fillRect(0, 0, samp.width, samp.height);
   sctx.drawImage(cam, sx, sy, cw, ch, 0, 0, samp.width, samp.height);
   const px = sctx.getImageData(0, 0, samp.width, samp.height).data;
-  const gray = new Float32Array(cols * rows), inside = new Uint8Array(cols * rows);
+  const gray = new Float32Array(cols * rows), inside = new Uint8Array(cols * rows), inCam = new Uint8Array(cols * rows);
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
     let s = 0;
     for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) {
@@ -249,16 +249,24 @@ function captureTarget() {
     const idx = r * cols + c; gray[idx] = s / (K * K * 255);
     // dentro l'immagine della webcam? e sulla persona?
     const vx = sx + (c + .5) / cols * cw, vy = sy + (r + .5) / rows * ch;
-    let ok = vx >= 0 && vy >= 0 && vx < vw && vy < vh;
+    const ok = vx >= 0 && vy >= 0 && vx < vw && vy < vh;
+    inCam[idx] = ok ? 1 : 0;
+    let okP = ok;
     if (ok && CFG.soloPersona && lastMask) {
       const mx = Math.min(lastMask.w - 1, Math.floor(vx / vw * lastMask.w)), my = Math.min(lastMask.h - 1, Math.floor(vy / vh * lastMask.h));
-      ok = lastMask.d[my * lastMask.w + mx] > 0.5;
+      okP = lastMask.d[my * lastMask.w + mx] > 0.5;
     }
-    inside[idx] = ok ? 1 : 0;
+    inside[idx] = okP ? 1 : 0;
   }
   // livelli automatici (2% - 98%) sulle sole caselle usate, poi contrasto e 8 grigi
   // i livelli si misurano sul viso (non su vestiti e capelli), così il viso usa tutti gli 8 grigi
   const fx0 = ((b.x0 * vw) - sx) / cw * cols, fx1 = ((b.x1 * vw) - sx) / cw * cols, fy0 = ((b.y0 * vh) - sy) / ch * rows, fy1 = ((b.y1 * vh) - sy) / ch * rows;
+  // controllo: se la maschera della persona non copre il viso è sbagliata, e allora non si usa
+  let nF = 0, nP = 0;
+  for (let r = Math.max(0, Math.floor(fy0)); r < Math.min(rows, Math.ceil(fy1)); r++)
+    for (let c = Math.max(0, Math.floor(fx0)); c < Math.min(cols, Math.ceil(fx1)); c++) { const i = r * cols + c; if (inCam[i]) { nF++; nP += inside[i]; } }
+  maskOk = !(CFG.soloPersona && lastMask) || nP >= nF * 0.5;
+  if (!maskOk) inside.set(inCam);
   let vals = [];
   for (let r = Math.max(0, Math.floor(fy0)); r < Math.min(rows, Math.ceil(fy1)); r++)
     for (let c = Math.max(0, Math.floor(fx0)); c < Math.min(cols, Math.ceil(fx1)); c++) if (inside[r * cols + c]) vals.push(gray[r * cols + c]);
@@ -425,6 +433,7 @@ function frame() {
   // stati: vuoto -> compone -> composto -> via -> vuoto
   if (phase === 'vuoto' && faceSince && now - faceSince >= CFG.attesa * 1000 && lastFace && imgs.length) {
     captureTarget(); startComposition(now);
+    if (!flies.length) { phase = 'vuoto'; faceSince = now; noFlies++; }
   }
   if ((phase === 'compone' || phase === 'composto') && faceGone && now - faceGone >= CFG.assenza * 1000) startLeaving(now);
 
@@ -530,9 +539,9 @@ async function switchToCPU(why) {
   if (switching || delegate === 'CPU' || !makeFace) return;
   switching = true; console.warn('Passo al riconoscimento senza GPU:', why);
   try {
-    const f = await makeFace('CPU'), sg = await makeSeg('CPU');
-    faces?.close?.(); segmenter?.close?.();
-    faces = f; segmenter = sg; delegate = 'CPU'; nErr = 0; nDet = 0; detStart = performance.now(); lastVideoT = -1;
+    const f = await makeFace('CPU');
+    faces?.close?.();
+    faces = f; delegate = 'CPU'; nErr = 0; nDet = 0; detStart = performance.now(); lastVideoT = -1;
   } catch (e) { detErr = 'anche senza GPU: ' + (e.message || e); }
   switching = false;
 }
@@ -548,7 +557,7 @@ function updateState(now) {
   else if (switching) main = 'Cambio modo di riconoscimento…';
   else if (faceSince) main = 'Volto trovato: resta fermo…';
   else main = 'Guarda la fotocamera: cerco un volto…';
-  const info = `fotocamera ${cam.videoWidth}×${cam.videoHeight} · riconoscimento ${delegate || '–'} · controlli ${nDet} · volti ${nFace}` + (imgs.length ? '' : ' · mosche non caricate');
+  const info = `fotocamera ${cam.videoWidth}×${cam.videoHeight} · riconoscimento ${delegate || '–'} · controlli ${nDet} · volti ${nFace}` + (imgs.length ? '' : ' · mosche non caricate') + (maskOk ? '' : ' · maschera persona ignorata') + (noFlies ? ` · ritratti vuoti ${noFlies}` : '');
   el.innerHTML = ''; el.append(main); const sm = document.createElement('small'); sm.textContent = info; el.append(sm);
   el.classList.toggle('err', err); el.classList.add('show');
 }
@@ -573,7 +582,8 @@ async function startCamera() {
   // ?cpu nell'indirizzo = senza scheda grafica (se con la GPU non trova il volto)
   const cpu = new URLSearchParams(location.search).has('cpu');
   makeFace = face; makeSeg = seg;
-  try { if (cpu) throw 0; segmenter = await seg('GPU'); } catch { segmenter = await seg('CPU'); }
+  // la maschera della persona serve una volta per ritratto: sempre senza GPU (su alcuni Android con la GPU è vuota)
+  segmenter = await seg('CPU');
   try { if (cpu) throw 0; faces = await face('GPU'); delegate = 'GPU'; } catch { faces = await face('CPU'); delegate = 'CPU'; }
   detStart = performance.now();
   status = 'pronto';
