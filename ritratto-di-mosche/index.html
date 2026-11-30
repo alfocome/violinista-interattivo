@@ -111,6 +111,7 @@
       <label>inquadratura (attorno al viso) <span id="v-inquadratura"></span><input id="r-inquadratura" type="range" min="1.3" max="4" step="0.05"></label>
       <label>attesa prima di partire <span id="v-attesa"></span><input id="r-attesa" type="range" min="0" max="5" step="0.1"></label>
       <label>assenza, poi volano via <span id="v-assenza"></span><input id="r-assenza" type="range" min="0.5" max="15" step="0.5"></label>
+      <label>disordine (righe → sparse) <span id="v-disordine"></span><input id="r-disordine" type="range" min="0" max="1" step="0.05"></label>
       <label>tempo per volare via <span id="v-dispersione"></span><input id="r-dispersione" type="range" min="1" max="30" step="0.5"></label>
       <label>sfondo (nero → bianco) <span id="v-sfondo"></span><input id="r-sfondo" type="range" min="0" max="1" step="0.01"></label>
     </div>
@@ -155,6 +156,7 @@ const CFG = {
   inquadratura: 2.3,   // altezza del ritratto rispetto all'altezza del viso
   attesa:      1.0,    // secondi con un volto davanti prima che partano le mosche
   assenza:     3.0,    // secondi senza volto prima che le mosche volino via
+  disordine:   0.6,    // 0 = mosche in righe regolari, 1 = sparse a caso (posizione e grandezza)
   dispersione: 6,      // secondi in cui tutte le mosche se ne vanno
   sfondo:      0.42,   // grigio dello sfondo, 0 = nero, 1 = bianco
   soloPersona: true,   // true: le mosche compongono solo la persona, non la stanza dietro
@@ -320,7 +322,7 @@ function startComposition(now) {
   for (let r = 0; r < t.rows; r++) for (let c = 0; c < t.cols; c++) {
     const l = t.level[r * t.cols + c]; if (l < 0) continue;
     const dur = Math.min(CFG.volo * rnd(.7, 1.3), T * .8);
-    flies.push({ c, r, l, jx: rnd(-.22, .22), jy: rnd(-.22, .22),
+    flies.push({ c, r, l, jx: (rnd(-1, 1) + rnd(-1, 1)) / 2, jy: (rnd(-1, 1) + rnd(-1, 1)) / 2, js: rnd(-1, 1),
       launch: Math.random() * (T - dur), dur, from: offscreenPoint(), path: null,
       spin: rnd(.25, 1) * (Math.random() < .5 ? -1 : 1), ang: 0, frame0: Math.random() * CFG.fotogrammi,
       fps: rnd(.85, 1.15), hov: rnd(0, 6.28), sc: 1, arrived: false, gone: false, x: -9999, y: -9999, dep: null });
@@ -336,7 +338,10 @@ function startLeaving(now) {
   }
   phase = 'via'; phaseT = now;
 }
-function home(f) { return [area.x + (f.c + .5 + f.jx) * cell, area.y + (f.r + .5 + f.jy) * cell]; }
+// disordine: spostamento fino a ~1 casella (più spesso poco) e grandezza ±35%
+const jit = () => .15 + .85 * CFG.disordine;
+function home(f) { return [area.x + (f.c + .5 + f.jx * jit()) * cell, area.y + (f.r + .5 + f.jy * jit()) * cell]; }
+const fsz = f => 1 + f.js * .35 * CFG.disordine;
 const easeOut = u => 1 - Math.pow(1 - u, 2.4), easeIn = u => u * u;
 
 function updateFly(f, now) {
@@ -385,14 +390,14 @@ function drawFlies(now) {
     if (f.x < -9000) continue;
     f.fr = Math.floor(f.frame0 + sec * CFG.ali * f.fps) % N;
     if (f.sc > 1.3) { big.push(f); continue; }
-    const k = base * f.sc / S, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
+    const k = base * f.sc * fsz(f) / S, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
     ctx.setTransform(cs, sn, -sn, cs, f.x * DPR, f.y * DPR);
     ctx.drawImage(atlas[f.l], (f.fr % AC) * S, Math.floor(f.fr / AC) * S, S, S, -S / 2, -S / 2, S, S);
   }
   // le mosche ancora vicine (grandi) sopra le altre, le più vicine in cima; disegnate dalle immagini a piena risoluzione
   big.sort((a, b) => a.sc - b.sc);
   for (const f of big) {
-    const im = imgs[f.l][f.fr], Z = im.naturalWidth, k = base * f.sc / Z, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
+    const im = imgs[f.l][f.fr], Z = im.naturalWidth, k = base * f.sc * fsz(f) / Z, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
     ctx.setTransform(cs, sn, -sn, cs, f.x * DPR, f.y * DPR);
     ctx.drawImage(im, -Z / 2, -Z / 2);
   }
@@ -459,8 +464,8 @@ function frame() {
 
 // ---------------------------------------------------------------- pannello regolazioni (tieni premuto A)
 const tune = $('tune');
-const TUNED = ['tempo', 'colonne', 'grandezza', 'vicino', 'volo', 'rotazione', 'ali', 'contrasto', 'inquadratura', 'attesa', 'assenza', 'dispersione', 'sfondo'];
-const UNIT = { tempo: ' s', colonne: '', grandezza: '', vicino: ' ×', volo: ' s', rotazione: ' °/s', ali: ' fps', contrasto: '', inquadratura: '', attesa: ' s', assenza: ' s', dispersione: ' s', sfondo: '' };
+const TUNED = ['tempo', 'colonne', 'grandezza', 'vicino', 'volo', 'rotazione', 'ali', 'contrasto', 'inquadratura', 'attesa', 'assenza', 'disordine', 'dispersione', 'sfondo'];
+const UNIT = { tempo: ' s', colonne: '', grandezza: '', vicino: ' ×', volo: ' s', rotazione: ' °/s', ali: ' fps', contrasto: '', inquadratura: '', attesa: ' s', assenza: ' s', disordine: '', dispersione: ' s', sfondo: '' };
 const DEC = { vicino: 0, tempo: 0, colonne: 0, rotazione: 0, ali: 0 };
 const DEFAULTS = {}; for (const k of [...TUNED, 'soloPersona']) DEFAULTS[k] = CFG[k];
 try { Object.assign(CFG, JSON.parse(localStorage.getItem('mosche-regolazioni') || '{}')); } catch {}
