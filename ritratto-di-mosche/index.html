@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ritratto di mosche</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #e9e6e0; }
+  #screen { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+  #intro { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+           background: rgba(0, 0, 0, .85); text-align: center; transition: opacity .6s;
+           font-size: min(44px, 3.6vh, 5vw); }
+  #intro.gone { opacity: 0; pointer-events: none; }
+  #intro .box { max-width: 22em; }
+  #intro h1 { font-weight: 500; font-size: 1.6em; letter-spacing: .02em; margin: 0 0 .6em; }
+  #intro p { margin: 0 0 1.4em; color: #bdb8ae; text-wrap: pretty; }
+  #start { font: inherit; color: #111; background: #e9e6e0; border: 0; border-radius: 999px;
+           padding: .5em 1.8em; cursor: pointer; font-weight: 600; }
+  #start:disabled { opacity: .5; cursor: default; }
+  #start:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+  #progress { margin-top: 1.2em; font-size: .8em; color: #8f8a80; min-height: 1.4em; }
+
+  #notice { position: fixed; left: 50%; bottom: calc(76px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); max-width: 90vw;
+            background: rgba(40, 40, 40, .92); color: #f2efe8; padding: .5em .9em; border-radius: .4em;
+            font-size: min(40px, 3.4vh, 4.6vw); opacity: 0; transition: opacity .5s; pointer-events: none; text-align: center; }
+  #notice.show { opacity: 1; }
+
+  #debug { position: fixed; top: 12px; left: 12px; display: none; background: rgba(0, 0, 0, .75);
+           padding: 10px; border-radius: 8px; font: 600 min(26px, 2.4vh)/1.4 ui-monospace, Consolas, monospace;
+           white-space: pre; color: #e9e6e0; }
+  #debug.show { display: block; }
+  #cam { display: block; width: 260px; transform: scaleX(-1); border-radius: 4px; margin-bottom: 6px; }
+  #target { display: block; width: 130px; image-rendering: pixelated; margin-bottom: 6px; background: #333; }
+
+  /* pannello regolazioni: grande, leggibile da lontano; tutto in em, si scala con font-size */
+  #tune { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); display: none;
+          width: min(36em, 96vw); max-height: 96vh; overflow: auto; box-sizing: border-box;
+          background: rgba(0, 0, 0, .95); padding: .45em .7em; border: 2px solid #555; border-radius: .4em;
+          font: 600 min(40px, 3.3vh, 2.6vw)/1.25 system-ui, "Segoe UI", sans-serif; color: #f2efe8; }
+  #tune.show { display: block; }
+  #tune h2 { font: inherit; font-size: 1.05em; margin: 0 0 .3em; }
+  #tune .cols { display: grid; grid-template-columns: 1fr 1fr; gap: .2em 1em; }
+  #tune .state { font-size: 1.3em; margin: .1em 0 .3em; }
+  #tune .state b { color: #ffe14a; }
+  #tune .big label { font-size: 1.15em; }
+  #tune label { display: block; margin-top: .2em; }
+  #tune label span { float: right; color: #ffe14a; font-variant-numeric: tabular-nums; }
+  #tune input[type=range] { -webkit-appearance: none; appearance: none; display: block; width: 100%;
+          height: .8em; margin: .05em 0 0; background: transparent; cursor: pointer; font: inherit; }
+  #tune input[type=range]::-webkit-slider-runnable-track { height: .3em; border-radius: .15em; background: #666; }
+  #tune input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: .9em; height: .9em; margin-top: -.3em;
+          border-radius: 50%; background: #ffe14a; }
+  #tune input[type=range]::-moz-range-track { height: .3em; border-radius: .15em; background: #666; }
+  #tune input[type=range]::-moz-range-thumb { width: .9em; height: .9em; border: 0; border-radius: 50%; background: #ffe14a; }
+  #tune input[type=checkbox] { width: 1.1em; height: 1.1em; vertical-align: -.1em; margin-right: .4em; accent-color: #ffe14a; }
+  #tune .hint { margin-top: .35em; color: #bdb8ae; font-size: .7em; font-weight: 400; }
+  #tune button { font: inherit; font-size: .7em; margin: .4em .3em 0 0; background: #444; color: #eee; border: 0; border-radius: .3em;
+          padding: .2em .7em; cursor: pointer; }
+  /* pulsanti a tocco (telefono / tablet): regolazioni, nuovo ritratto, schermo intero */
+  #touch { position: fixed; right: calc(10px + env(safe-area-inset-right, 0px)); bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+           display: none; gap: 10px; z-index: 5; }
+  #touch.show { display: flex; }
+  #touch button { width: 52px; height: 52px; border-radius: 50%; border: 0; background: rgba(0, 0, 0, .45); color: #fff;
+           font: 600 26px/52px system-ui, sans-serif; padding: 0; cursor: pointer; opacity: .55; }
+  #touch button:active { opacity: 1; }
+  #tune .close { display: none; float: right; font-size: .9em; margin: 0; }
+  #tune.touch .close { display: inline-block; }
+  @media (max-width: 700px) {
+    #tune { font-size: min(20px, 4.4vw); width: 96vw; max-height: 90vh; }
+    #tune .cols { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+
+<div id="debug"><video id="cam" playsinline muted></video><canvas id="target"></canvas><span id="stats"></span></div>
+<div id="notice" role="status"></div>
+
+<div id="tune" aria-label="Regolazioni">
+  <h2><button class="close" id="t-close">chiudi ✕</button>Regolazioni <span id="t-how">(tieni premuto A)</span></h2>
+  <div class="state">Stato: <b id="t-state">–</b></div>
+  <div class="big">
+    <label>tempo di composizione <span id="v-tempo"></span><input id="r-tempo" type="range" min="3" max="60" step="1"></label>
+  </div>
+  <div class="cols">
+    <div>
+      <label>mosche per riga <span id="v-colonne"></span><input id="r-colonne" type="range" min="12" max="80" step="1"></label>
+      <label>grandezza mosche <span id="v-grandezza"></span><input id="r-grandezza" type="range" min="0.6" max="3" step="0.05"></label>
+      <label>grandezza iniziale (vicine) <span id="v-vicino"></span><input id="r-vicino" type="range" min="1" max="60" step="1"></label>
+      <label>durata di un volo <span id="v-volo"></span><input id="r-volo" type="range" min="1" max="10" step="0.5"></label>
+      <label>rotazione a destinazione <span id="v-rotazione"></span><input id="r-rotazione" type="range" min="0" max="90" step="1"></label>
+      <label>velocità ali <span id="v-ali"></span><input id="r-ali" type="range" min="5" max="60" step="1"></label>
+    </div>
+    <div>
+      <label>contrasto ritratto <span id="v-contrasto"></span><input id="r-contrasto" type="range" min="0.5" max="2.5" step="0.05"></label>
+      <label>inquadratura (attorno al viso) <span id="v-inquadratura"></span><input id="r-inquadratura" type="range" min="1.3" max="4" step="0.05"></label>
+      <label>attesa prima di partire <span id="v-attesa"></span><input id="r-attesa" type="range" min="0" max="5" step="0.1"></label>
+      <label>assenza, poi volano via <span id="v-assenza"></span><input id="r-assenza" type="range" min="0.5" max="15" step="0.5"></label>
+      <label>tempo per volare via <span id="v-dispersione"></span><input id="r-dispersione" type="range" min="1" max="30" step="0.5"></label>
+      <label>sfondo (nero → bianco) <span id="v-sfondo"></span><input id="r-sfondo" type="range" min="0" max="1" step="0.01"></label>
+    </div>
+  </div>
+  <label><input id="c-soloPersona" type="checkbox">mosche solo sulla persona (lo sfondo della stanza resta vuoto)</label>
+  <button id="t-reset">valori iniziali</button><button id="t-new">nuovo ritratto (R)</button>
+  <div class="hint">Con A premuto: frecce sinistra/destra = tempo di composizione (±1 s), su/giù = mosche per riga.
+    I valori restano salvati in questo browser. Le mosche per riga valgono dal ritratto successivo.</div>
+</div>
+
+<div id="touch"><button id="b-tune" aria-label="Regolazioni">⚙</button><button id="b-new" aria-label="Nuovo ritratto">↻</button><button id="b-full" aria-label="Schermo intero">⛶</button></div>
+
+<div id="intro">
+  <div class="box">
+    <h1>Ritratto di mosche</h1>
+    <p>Mettiti davanti alla webcam e resta fermo: arriveranno le mosche a comporre il tuo ritratto.
+       L'immagine della webcam resta sul tuo dispositivo: non viene registrata né inviata.</p>
+    <button id="start" disabled>Avvia</button>
+    <div id="progress">Caricamento delle mosche…</div>
+  </div>
+</div>
+
+<script type="module">
+// =====================================================================================
+//  03 RITRATTO DI MOSCHE
+//  Quando uno spettatore resta davanti alla webcam, il programma fotografa il suo viso,
+//  lo riduce a una griglia di "pixel" in 8 grigi e per ogni pixel fa arrivare da fuori
+//  schermo una mosca del grigio giusto (grigio_1 = chiarissima ... grigio_8 = scurissima).
+//  Arrivata, la mosca resta al suo posto girando lentamente su se stessa e sbattendo le ali.
+//  Se lo spettatore se ne va, le mosche volano via e lo schermo torna vuoto.
+//  Volto: MediaPipe Face Landmarker. Persona: MediaPipe selfie segmenter.
+// =====================================================================================
+const CFG = {
+  tempo:       20,     // secondi perché TUTTE le mosche arrivino (slider grande nel pannello)
+  colonne:     innerWidth < 700 ? 26 : 40,   // mosche per riga del ritratto (le righe sono 4/3 delle colonne); meno sul telefono
+  grandezza:   1.6,    // grandezza della mosca rispetto alla sua casella (1 = una casella)
+  vicino:      24,     // quanto è grande quando entra da fuori (volte la grandezza finale): sembra vicinissima e si allontana
+  volo:        3.5,    // secondi medi di un singolo volo da fuori schermo al posto
+  rotazione:   25,     // gradi al secondo (massimo) della rotazione su se stessa, a destinazione
+  ali:         40,     // fotogrammi al secondo della sequenza delle ali (48 fotogrammi = 2 battiti)
+  contrasto:   1.2,    // contrasto del ritratto prima di dividerlo in 8 grigi
+  inquadratura: 2.3,   // altezza del ritratto rispetto all'altezza del viso
+  attesa:      1.0,    // secondi con un volto davanti prima che partano le mosche
+  assenza:     3.0,    // secondi senza volto prima che le mosche volino via
+  dispersione: 6,      // secondi in cui tutte le mosche se ne vanno
+  sfondo:      0.42,   // grigio dello sfondo, 0 = nero, 1 = bianco
+  soloPersona: true,   // true: le mosche compongono solo la persona, non la stanza dietro
+  specchio:    true,   // ritratto a specchio, come guardarsi allo specchio
+  livelli:     8,      // gradazioni di grigio (cartelle grigio_1 ... grigio_8)
+  fotogrammi:  48,     // fotogrammi di ogni sequenza
+  cartella:    'mosca in volo/grigi',
+};
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL  = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+const cam = $('cam'), debug = $('debug');
+let W = 0, H = 0, DPR = 1;
+let status = 'caricamento', segmenter = null, faces = null;
+let noticeTimer = 0;
+function notice(text, ms = 4000) {
+  const n = $('notice'); n.textContent = text; n.classList.add('show');
+  clearTimeout(noticeTimer); noticeTimer = setTimeout(() => n.classList.remove('show'), ms);
+}
+function resize() {
+  DPR = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  layout(); atlasDirty = true;
+}
+addEventListener('resize', resize);
+
+// ---------------------------------------------------------------- sequenze delle mosche
+const imgs = [];   // imgs[livello][fotogramma]
+async function loadFlies() {
+  let done = 0; const tot = CFG.livelli * CFG.fotogrammi, jobs = [];
+  for (let l = 0; l < CFG.livelli; l++) {
+    imgs[l] = [];
+    for (let f = 0; f < CFG.fotogrammi; f++) {
+      const im = new Image();
+      im.src = `${CFG.cartella}/grigio_${l + 1}/mosca_g${l + 1}_${String(f).padStart(2, '0')}.png`;
+      imgs[l][f] = im;
+      jobs.push(im.decode().then(() => { done++; if (done % 16 === 0) $('progress').textContent = `Caricamento delle mosche… ${Math.round(done / tot * 100)}%`; }));
+    }
+  }
+  await Promise.all(jobs);
+}
+// per disegnarne migliaia velocemente: ogni sequenza ridotta alla misura giusta in un "atlante"
+const atlas = []; let atlasS = 0, atlasDirty = true;
+const AC = 8;   // fotogrammi per riga dell'atlante
+function buildAtlas() {
+  const S = Math.max(12, Math.min(256, Math.round(cell * CFG.grandezza * DPR)));
+  atlasS = S; atlasDirty = false;
+  for (let l = 0; l < CFG.livelli; l++) {
+    const c = atlas[l] || (atlas[l] = document.createElement('canvas'));
+    c.width = S * AC; c.height = S * Math.ceil(CFG.fotogrammi / AC);
+    const g = c.getContext('2d'); g.clearRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high';
+    for (let f = 0; f < CFG.fotogrammi; f++) g.drawImage(imgs[l][f], (f % AC) * S, Math.floor(f / AC) * S, S, S);
+  }
+}
+
+// ---------------------------------------------------------------- impaginazione del ritratto
+let cols = CFG.colonne, rows = Math.round(CFG.colonne * 4 / 3), cell = 10, area = { x: 0, y: 0, w: 0, h: 0 };
+function layout() {
+  const h = H * 0.94, w = h * cols / rows;
+  const s = Math.min(1, W * 0.96 / w);
+  area = { w: w * s, h: h * s, x: (W - w * s) / 2, y: (H - h * s) / 2 };
+  cell = area.w / cols;
+}
+
+// ---------------------------------------------------------------- il ritratto: dalla webcam a una griglia di grigi
+const samp = document.createElement('canvas'), sctx = samp.getContext('2d', { willReadFrequently: true });
+let lastFace = null, lastMask = null, target = null;
+function faceBox(lm) {
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const p of lm) { if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+  return { x0, y0, x1, y1 };
+}
+function captureTarget() {
+  cols = Math.round(CFG.colonne); rows = Math.round(cols * 4 / 3); layout(); atlasDirty = true;
+  const vw = cam.videoWidth, vh = cam.videoHeight, b = lastFace;
+  const fh = (b.y1 - b.y0) * vh, cx = (b.x0 + b.x1) / 2 * vw, cy = (b.y0 + b.y1) / 2 * vh + fh * 0.12;
+  const ch = fh * CFG.inquadratura, cw = ch * cols / rows, sx = cx - cw / 2, sy = cy - ch / 2;
+  const K = 4; samp.width = cols * K; samp.height = rows * K;
+  sctx.fillStyle = '#000'; sctx.fillRect(0, 0, samp.width, samp.height);
+  sctx.drawImage(cam, sx, sy, cw, ch, 0, 0, samp.width, samp.height);
+  const px = sctx.getImageData(0, 0, samp.width, samp.height).data;
+  const gray = new Float32Array(cols * rows), inside = new Uint8Array(cols * rows);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    let s = 0;
+    for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) {
+      const o = ((r * K + j) * samp.width + c * K + i) * 4; s += 0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2];
+    }
+    const idx = r * cols + c; gray[idx] = s / (K * K * 255);
+    // dentro l'immagine della webcam? e sulla persona?
+    const vx = sx + (c + .5) / cols * cw, vy = sy + (r + .5) / rows * ch;
+    let ok = vx >= 0 && vy >= 0 && vx < vw && vy < vh;
+    if (ok && CFG.soloPersona && lastMask) {
+      const mx = Math.min(lastMask.w - 1, Math.floor(vx / vw * lastMask.w)), my = Math.min(lastMask.h - 1, Math.floor(vy / vh * lastMask.h));
+      ok = lastMask.d[my * lastMask.w + mx] > 0.5;
+    }
+    inside[idx] = ok ? 1 : 0;
+  }
+  // livelli automatici (2% - 98%) sulle sole caselle usate, poi contrasto e 8 grigi
+  // i livelli si misurano sul viso (non su vestiti e capelli), così il viso usa tutti gli 8 grigi
+  const fx0 = ((b.x0 * vw) - sx) / cw * cols, fx1 = ((b.x1 * vw) - sx) / cw * cols, fy0 = ((b.y0 * vh) - sy) / ch * rows, fy1 = ((b.y1 * vh) - sy) / ch * rows;
+  let vals = [];
+  for (let r = Math.max(0, Math.floor(fy0)); r < Math.min(rows, Math.ceil(fy1)); r++)
+    for (let c = Math.max(0, Math.floor(fx0)); c < Math.min(cols, Math.ceil(fx1)); c++) if (inside[r * cols + c]) vals.push(gray[r * cols + c]);
+  if (vals.length < 20) { vals = []; for (let i = 0; i < gray.length; i++) if (inside[i]) vals.push(gray[i]); }
+  vals.sort((a, b) => a - b);
+  const lo = vals[Math.floor(vals.length * .03)] ?? 0, hi = vals[Math.floor(vals.length * .97)] ?? 1;
+  const L = CFG.livelli, level = new Int8Array(cols * rows).fill(-1);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const idx = r * cols + c; if (!inside[idx]) continue;
+    let t = (gray[idx] - lo) / Math.max(1e-3, hi - lo);
+    t = Math.min(1, Math.max(0, (t - .5) * CFG.contrasto + .5));
+    const cc = CFG.specchio ? cols - 1 - c : c;
+    level[r * cols + cc] = Math.min(L - 1, Math.max(0, Math.round((1 - t) * (L - 1))));   // 0 = chiarissima
+  }
+  target = { cols, rows, level };
+  drawTargetPreview();
+  return target;
+}
+function drawTargetPreview() {
+  const t = $('target'); t.width = target.cols; t.height = target.rows;
+  const g = t.getContext('2d'), id = g.createImageData(target.cols, target.rows);
+  for (let i = 0; i < target.level.length; i++) {
+    const l = target.level[i], v = l < 0 ? 60 : Math.round(255 * (1 - l / (CFG.livelli - 1)));
+    id.data[i * 4] = l < 0 ? 40 : v; id.data[i * 4 + 1] = l < 0 ? 0 : v; id.data[i * 4 + 2] = l < 0 ? 0 : v; id.data[i * 4 + 3] = 255;
+  }
+  g.putImageData(id, 0, 0);
+}
+
+// ---------------------------------------------------------------- le mosche
+let flies = [], phase = 'vuoto', phaseT = 0, faceSince = 0, faceGone = 0;
+const rnd = (a, b) => a + Math.random() * (b - a);
+function offscreenPoint() {
+  const a = Math.random() * Math.PI * 2, R = Math.hypot(W, H) * 0.55 + cell * CFG.grandezza * Math.max(1, CFG.vicino) * 0.5;
+  return [W / 2 + Math.cos(a) * R, H / 2 + Math.sin(a) * R];
+}
+function bez(p0, p1, p2, p3, u) {
+  const v = 1 - u;
+  return [v * v * v * p0[0] + 3 * v * v * u * p1[0] + 3 * v * u * u * p2[0] + u * u * u * p3[0],
+          v * v * v * p0[1] + 3 * v * v * u * p1[1] + 3 * v * u * u * p2[1] + u * u * u * p3[1]];
+}
+function makePath(from, to) {
+  const d = Math.hypot(to[0] - from[0], to[1] - from[1]), spread = d * 0.35;
+  return [from,
+          [from[0] + (to[0] - from[0]) * .35 + rnd(-spread, spread), from[1] + (to[1] - from[1]) * .35 + rnd(-spread, spread)],
+          [to[0] + rnd(-1, 1) * Math.min(spread, H * .2), to[1] + rnd(-1, 1) * Math.min(spread, H * .2)],
+          to];
+}
+function startComposition(now) {
+  const t = target, T = CFG.tempo;
+  flies = [];
+  for (let r = 0; r < t.rows; r++) for (let c = 0; c < t.cols; c++) {
+    const l = t.level[r * t.cols + c]; if (l < 0) continue;
+    const dur = Math.min(CFG.volo * rnd(.7, 1.3), T * .8);
+    flies.push({ c, r, l, jx: rnd(-.22, .22), jy: rnd(-.22, .22),
+      launch: Math.random() * (T - dur), dur, from: offscreenPoint(), path: null,
+      spin: rnd(.25, 1) * (Math.random() < .5 ? -1 : 1), ang: 0, frame0: Math.random() * CFG.fotogrammi,
+      fps: rnd(.85, 1.15), hov: rnd(0, 6.28), sc: 1, arrived: false, gone: false, x: -9999, y: -9999, dep: null });
+  }
+  // ordine di disegno casuale (non a righe)
+  for (let i = flies.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [flies[i], flies[j]] = [flies[j], flies[i]]; }
+  phase = 'compone'; phaseT = now;
+}
+function startLeaving(now) {
+  for (const f of flies) {
+    const delay = Math.random() * CFG.dispersione * .6;
+    f.dep = { t0: now + delay * 1000, dur: CFG.volo * rnd(.6, 1.1) * 1000, path: null };
+  }
+  phase = 'via'; phaseT = now;
+}
+function home(f) { return [area.x + (f.c + .5 + f.jx) * cell, area.y + (f.r + .5 + f.jy) * cell]; }
+const easeOut = u => 1 - Math.pow(1 - u, 2.4), easeIn = u => u * u;
+
+function updateFly(f, now) {
+  const t = (now - phaseT) / 1000, sec = now / 1000;
+  if (f.dep && now >= f.dep.t0) {                       // vola via
+    if (!f.dep.path) {
+      if (f.x < -9000) { f.gone = true; return; }       // non era ancora partita
+      f.dep.path = makePath([f.x, f.y], offscreenPoint());
+    }
+    const u = Math.min(1, (now - f.dep.t0) / f.dep.dur);
+    if (u >= 1) { f.gone = true; return; }
+    const e = easeIn(u), p = bez(...f.dep.path, e), q = bez(...f.dep.path, Math.min(1, e + .02));
+    f.x = p[0]; f.y = p[1]; f.sc = 1 + (CFG.vicino - 1) * Math.pow(e, 1.6);   // torna verso di noi: si ingrandisce
+    if (u > .03) f.ang = Math.atan2(q[1] - p[1], q[0] - p[0]) - Math.PI;
+    return;
+  }
+  if (f.dep && !f.dep.path && f.x < -9000) return;
+  const [hx, hy] = home(f);
+  const u = (t - f.launch) / f.dur;
+  if (u < 0 && !f.arrived) { f.x = -9999; return; }
+  if (u < 1 && !f.arrived) {                            // in volo verso il suo posto
+    f.path = f.path && f.path[3][0] === hx && f.path[3][1] === hy ? f.path : makePath(f.from, [hx, hy]);
+    const e = easeOut(u), p = bez(...f.path, e);
+    const w = (1 - e) * cell * 1.2;                     // ondeggiamento del volo
+    f.sc = 1 + (CFG.vicino - 1) * Math.pow(1 - e, 1.6);   // entra vicinissima e si allontana: rimpicciolisce
+    f.x = p[0] + Math.sin(sec * 7 + f.hov) * w * f.sc; f.y = p[1] + Math.cos(sec * 5.3 + f.hov) * w * f.sc;
+    const ue = easeOut(Math.min(u, .9)), a = bez(...f.path, ue), b = bez(...f.path, Math.min(1, ue + .02));
+    f.ang = Math.atan2(b[1] - a[1], b[0] - a[0]) - Math.PI;   // la testa (a sinistra nei PNG) guarda dove va
+    f.arriveT = null;
+    return;
+  }
+  if (!f.arrived) { f.arrived = true; f.arriveSec = sec; f.ang0 = f.ang; }
+  f.sc = 1;
+  // a destinazione: gira lentamente su se stessa, con un piccolo tremolio di posizione
+  f.ang = f.ang0 + f.spin * CFG.rotazione * Math.PI / 180 * (sec - f.arriveSec);
+  f.x = hx + Math.sin(sec * 2.1 + f.hov) * cell * .05;
+  f.y = hy + Math.cos(sec * 1.7 + f.hov * 1.3) * cell * .05;
+}
+
+function drawFlies(now) {
+  if (atlasDirty) buildAtlas();
+  const S = atlasS, base = cell * CFG.grandezza * DPR, sec = now / 1000, N = CFG.fotogrammi;
+  let alive = 0; const big = [];
+  for (const f of flies) {
+    if (f.gone) continue; alive++;
+    if (f.x < -9000) continue;
+    f.fr = Math.floor(f.frame0 + sec * CFG.ali * f.fps) % N;
+    if (f.sc > 1.3) { big.push(f); continue; }
+    const k = base * f.sc / S, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
+    ctx.setTransform(cs, sn, -sn, cs, f.x * DPR, f.y * DPR);
+    ctx.drawImage(atlas[f.l], (f.fr % AC) * S, Math.floor(f.fr / AC) * S, S, S, -S / 2, -S / 2, S, S);
+  }
+  // le mosche ancora vicine (grandi) sopra le altre, le più vicine in cima; disegnate dalle immagini a piena risoluzione
+  big.sort((a, b) => a.sc - b.sc);
+  for (const f of big) {
+    const im = imgs[f.l][f.fr], Z = im.naturalWidth, k = base * f.sc / Z, cs = Math.cos(f.ang) * k, sn = Math.sin(f.ang) * k;
+    ctx.setTransform(cs, sn, -sn, cs, f.x * DPR, f.y * DPR);
+    ctx.drawImage(im, -Z / 2, -Z / 2);
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  return alive;
+}
+
+// ---------------------------------------------------------------- ciclo principale
+let lastDetect = 0, nDet = 0, nFace = 0, lastVideoT = -1, fpsAvg = 60, lastFrame = performance.now(), arrivedCount = 0;
+function detect(now) {
+  // basta guardare ~12 volte al secondo se c'è qualcuno: lascia più tempo al disegno delle mosche
+  if (!faces || cam.readyState < 2 || cam.currentTime === lastVideoT || now - lastDetect < 80) return;
+  lastVideoT = cam.currentTime; lastDetect = now;
+  const r = faces.detectForVideo(cam, now); nDet++; if (r.faceLandmarks?.length) nFace++;
+  const lm = r.faceLandmarks?.[0];
+  if (lm) {
+    lastFace = faceBox(lm);
+    if (!faceSince) faceSince = now; faceGone = 0;
+  } else { faceSince = 0; if (!faceGone) faceGone = now; }
+  // la maschera della persona serve solo al momento della "foto"
+  if (segmenter && lm && phase === 'vuoto' && now - faceSince > CFG.attesa * 1000 - 400) {
+    segmenter.segmentForVideo(cam, now, res => {
+      const m = res.confidenceMasks?.[0];
+      if (m) { lastMask = { w: m.width, h: m.height, d: m.getAsFloat32Array().slice() }; }
+      res.close?.();
+    });
+  }
+}
+function frame() {
+  const now = performance.now();
+  fpsAvg = fpsAvg * .95 + 1000 / Math.max(1, now - lastFrame) * .05; lastFrame = now;
+  try { detect(now); } catch (e) { console.error(e); }
+  // stati: vuoto -> compone -> composto -> via -> vuoto
+  if (phase === 'vuoto' && faceSince && now - faceSince >= CFG.attesa * 1000 && lastFace && imgs.length) {
+    captureTarget(); startComposition(now);
+  }
+  if ((phase === 'compone' || phase === 'composto') && faceGone && now - faceGone >= CFG.assenza * 1000) startLeaving(now);
+
+  const g = Math.round(CFG.sfondo * 255);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = `rgb(${g},${g},${g})`; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  arrivedCount = 0;
+  for (const f of flies) { updateFly(f, now); if (f.arrived && !f.dep) arrivedCount++; }
+  const alive = drawFlies(now);
+  if (phase === 'compone' && arrivedCount === flies.length) phase = 'composto';
+  if (phase === 'via' && alive === 0) { flies = []; phase = 'vuoto'; faceSince = faceSince ? now : 0; }
+
+  if (tune.classList.contains('show')) updateTune(now);
+  if (debug.classList.contains('show')) $('stats').textContent = [
+    `stato: ${phase}   ${status}`, `fps: ${fpsAvg.toFixed(0)}`,
+    `mosche: ${flies.length}  arrivate: ${arrivedCount}`,
+    `griglia: ${cols} x ${rows}  casella ${cell.toFixed(1)} px`,
+    `volto: ${faceSince ? 'sì' : 'no'}`,
+  ].join('\n');
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- pannello regolazioni (tieni premuto A)
+const tune = $('tune');
+const TUNED = ['tempo', 'colonne', 'grandezza', 'vicino', 'volo', 'rotazione', 'ali', 'contrasto', 'inquadratura', 'attesa', 'assenza', 'dispersione', 'sfondo'];
+const UNIT = { tempo: ' s', colonne: '', grandezza: '', vicino: ' ×', volo: ' s', rotazione: ' °/s', ali: ' fps', contrasto: '', inquadratura: '', attesa: ' s', assenza: ' s', dispersione: ' s', sfondo: '' };
+const DEC = { vicino: 0, tempo: 0, colonne: 0, rotazione: 0, ali: 0 };
+const DEFAULTS = {}; for (const k of [...TUNED, 'soloPersona']) DEFAULTS[k] = CFG[k];
+try { Object.assign(CFG, JSON.parse(localStorage.getItem('mosche-regolazioni') || '{}')); } catch {}
+if (CFG.vicino === 12) CFG.vicino = 24;   // vecchio valore iniziale salvato: passa al nuovo (24)
+function showTune() {
+  for (const k of TUNED) { $('r-' + k).value = CFG[k]; $('v-' + k).textContent = CFG[k].toFixed(DEC[k] ?? 2) + UNIT[k]; }
+  $('c-soloPersona').checked = CFG.soloPersona;
+}
+function save() { try { localStorage.setItem('mosche-regolazioni', JSON.stringify(Object.fromEntries([...TUNED, 'soloPersona'].map(t => [t, CFG[t]])))); } catch {} }
+function setTune(k, v) {
+  const r = $('r-' + k), old = CFG[k];
+  CFG[k] = Math.round(Math.min(+r.max, Math.max(+r.min, v)) * 100) / 100;
+  if (k === 'tempo') retime(old, CFG[k]);
+  if (k === 'grandezza') atlasDirty = true;
+  save(); showTune();
+}
+// cambiare il tempo durante la composizione: le mosche non ancora partite si ridistribuiscono
+function retime(oldT, newT) {
+  if (phase !== 'compone') return;
+  const t = (performance.now() - phaseT) / 1000, s = newT / oldT;
+  for (const f of flies) if (!f.arrived && f.launch > t) f.launch = t + (f.launch - t) * s;
+}
+for (const k of TUNED) $('r-' + k).addEventListener('input', e => setTune(k, +e.target.value));
+$('c-soloPersona').addEventListener('change', e => { CFG.soloPersona = e.target.checked; save(); });
+$('t-reset').addEventListener('click', () => { for (const k of TUNED) setTune(k, DEFAULTS[k]); CFG.soloPersona = DEFAULTS.soloPersona; save(); showTune(); });
+$('t-new').addEventListener('click', newPortrait);
+function newPortrait() {
+  if (phase === 'compone' || phase === 'composto') startLeaving(performance.now());
+  notice('Nuovo ritratto: le mosche volano via e poi tornano', 3000);
+}
+function updateTune(now) {
+  const txt = { vuoto: 'in attesa di uno spettatore', compone: 'composizione', composto: 'ritratto composto', via: 'le mosche volano via' }[phase];
+  const pc = flies.length ? Math.round(arrivedCount / flies.length * 100) : 0;
+  const el = phase === 'compone' ? ` ${pc}% · ${Math.max(0, CFG.tempo - (now - phaseT) / 1000).toFixed(0)} s` : '';
+  $('t-state').textContent = `${txt}${el} · ${flies.length} mosche`;
+}
+function hideTune() { tune.classList.remove('show'); document.activeElement?.blur?.(); }
+addEventListener('keyup', e => { if (e.key === 'a' || e.key === 'A') hideTune(); });
+addEventListener('blur', hideTune);
+// telefono / tablet: pulsanti a tocco al posto dei tasti
+const TOUCH = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+function toggleFull() {
+  if (document.fullscreenElement) document.exitFullscreen?.();
+  else document.documentElement.requestFullscreen?.().catch(() => {});
+}
+$('b-tune').addEventListener('click', () => { if (tune.classList.contains('show')) hideTune(); else { showTune(); tune.classList.add('show', 'touch'); } });
+$('b-new').addEventListener('click', newPortrait);
+$('b-full').addEventListener('click', toggleFull);
+$('t-close').addEventListener('click', hideTune);
+if (!document.documentElement.requestFullscreen) $('b-full').hidden = true;
+if (TOUCH) $('t-how').textContent = '(⚙)';
+showTune();
+
+addEventListener('keydown', e => {
+  if (e.key === 'a' || e.key === 'A') { if (!e.repeat) { showTune(); tune.classList.add('show'); } return; }
+  if (tune.classList.contains('show') && e.key.startsWith('Arrow')) {
+    e.preventDefault();
+    if (e.key === 'ArrowRight') setTune('tempo', CFG.tempo + 1);
+    if (e.key === 'ArrowLeft')  setTune('tempo', CFG.tempo - 1);
+    if (e.key === 'ArrowUp')    setTune('colonne', CFG.colonne + 1);
+    if (e.key === 'ArrowDown')  setTune('colonne', CFG.colonne - 1);
+    return;
+  }
+  if (e.key === 'd' || e.key === 'D') debug.classList.toggle('show');
+  if (e.key === 'r' || e.key === 'R') newPortrait();
+  if (e.key === 'f' || e.key === 'F') {
+    toggleFull();
+  }
+});
+
+// ---------------------------------------------------------------- avvio
+async function startCamera() {
+  status = 'webcam: richiesta';
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }, audio: false,
+  });
+  cam.srcObject = stream;
+  await cam.play();
+  status = 'modelli: caricamento';
+  const { ImageSegmenter, FaceLandmarker, FilesetResolver } = await import(`${VISION}/vision_bundle.mjs`);
+  const fileset = await FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+  const seg = delegate => ImageSegmenter.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: SEG_MODEL, delegate }, runningMode: 'VIDEO',
+    outputConfidenceMasks: true, outputCategoryMask: false,
+  });
+  const face = delegate => FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: FACE_MODEL, delegate }, runningMode: 'VIDEO', numFaces: 1,
+  });
+  // ?cpu nell'indirizzo = senza scheda grafica (se con la GPU non trova il volto)
+  const cpu = new URLSearchParams(location.search).has('cpu');
+  try { if (cpu) throw 0; segmenter = await seg('GPU'); } catch { segmenter = await seg('CPU'); }
+  try { if (cpu) throw 0; faces = await face('GPU'); } catch { faces = await face('CPU'); }
+  status = 'pronto' + (cpu ? ' (CPU)' : '');
+}
+
+resize();
+loadFlies().then(() => {
+  $('start').disabled = false; $('progress').textContent = '';
+}).catch(err => { $('progress').textContent = 'Mosche non trovate (cartella "' + CFG.cartella + '"): ' + err; });
+$('start').addEventListener('click', () => {
+  $('start').disabled = true; $('progress').textContent = 'Avvio della webcam…';
+  startCamera().then(() => {
+    $('intro').classList.add('gone');
+    $('touch').classList.add('show');
+    navigator.wakeLock?.request('screen').catch(() => {});
+    notice(TOUCH ? '⚙ = regolazioni · ↻ = nuovo ritratto' : 'F = schermo intero · A tenuto = regolazioni · R = nuovo ritratto · D = dati', 6000);
+  }).catch(err => {
+    console.error(err); status = 'errore: ' + (err.message || err);
+    $('start').disabled = false;
+    $('progress').textContent = 'Webcam o modelli non disponibili: ' + (err.message || err);
+  });
+});
+requestAnimationFrame(frame);
+
+// per le prove dalla console
+window.mosche = { config: CFG, get stato() { return phase; }, get mosche() { return flies; }, get ritratto() { return target; },
+  get arrivate() { return arrivedCount; }, get fps() { return fpsAvg; },
+  get modelli() { return status; }, get rilevamenti() { return [nDet, nFace]; }, get volto() { return lastFace; } };
+</script>
+</body>
+</html>
